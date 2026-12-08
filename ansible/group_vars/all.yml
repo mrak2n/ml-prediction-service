@@ -1,0 +1,6 @@
+---
+lab6_db_name: ml_predictions
+lab6_db_user: ml_app
+lab6_db_address: 10.10.10.101
+lab6_app_address: 10.10.10.102
+lab6_db_password: "{{ lookup('ansible.builtin.env', 'LAB6_DB_PASSWORD') }}"

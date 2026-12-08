@@ -1,0 +1,106 @@
+---
+- name: Configure Docker and ML Prediction Service on VM2
+  hosts: app
+  vars:
+    lab6_project_path: /home/student/ml-prediction-service
+    lab6_requested_image: "{{ lookup('ansible.builtin.env', 'LAB6_APP_IMAGE') }}"
+    lab6_service_image: "{{ lab6_requested_image | default(lab6_running_image.stdout, true) }}"
+  tasks:
+    - name: Ensure Docker and Compose v2 are installed
+      become: true
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - docker-compose-v2
+        state: present
+        cache_valid_time: 3600
+
+    - name: Start and enable Docker
+      become: true
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Ensure student can use Docker
+      become: true
+      ansible.builtin.user:
+        name: student
+        groups: docker
+        append: true
+
+    - name: Check the project checkout
+      ansible.builtin.stat:
+        path: "{{ lab6_project_path }}/.git"
+      register: lab6_checkout
+
+    - name: Clone the project on a fresh VM
+      ansible.builtin.git:
+        repo: https://github.com/mrak2n/ml-prediction-service.git
+        dest: "{{ lab6_project_path }}"
+        version: main
+      when: not lab6_checkout.stat.exists
+
+    - name: Check the local database configuration
+      ansible.builtin.stat:
+        path: "{{ lab6_project_path }}/docker/.env"
+      register: lab6_dotenv
+
+    - name: Require a database password for a fresh VM
+      ansible.builtin.assert:
+        that:
+          - lab6_dotenv.stat.exists or lab6_db_password | length > 0
+        fail_msg: Set LAB6_DB_PASSWORD in the Ansible control environment before deploying a fresh VM.
+
+    - name: Create the application environment on a fresh VM
+      ansible.builtin.copy:
+        dest: "{{ lab6_project_path }}/docker/.env"
+        mode: "0600"
+        content: |
+          DB_NAME={{ lab6_db_name }}
+          DB_USER={{ lab6_db_user }}
+          DB_HOST={{ lab6_db_address }}
+          DB_PORT=5432
+          DB_PASSWORD={{ lab6_db_password }}
+          DB_SSLMODE=require
+      when: not lab6_dotenv.stat.exists
+      no_log: true
+
+    - name: Identify the image used by the current CI/CD deployment
+      become: true
+      ansible.builtin.command:
+        argv: [docker, inspect, ml-app, --format, "{{ '{{.Config.Image}}' }}"]
+      register: lab6_running_image
+      changed_when: false
+      failed_when: lab6_running_image.rc not in [0, 1]
+
+    - name: Require a published image pinned by digest
+      ansible.builtin.assert:
+        that:
+          - lab6_service_image is match('^ghcr[.]io/mrak2n/ml-prediction-service/ml-app@sha256:[0-9a-f]{64}$')
+        fail_msg: Set LAB6_APP_IMAGE to a published digest and authenticate to GHCR before a fresh deployment.
+
+    - name: Converge the ML service with Docker Compose
+      become: true
+      community.docker.docker_compose_v2:
+        project_src: "{{ lab6_project_path }}/docker"
+        project_name: docker
+        files:
+          - docker-compose.deploy.yml
+        build: never
+        pull: missing
+        state: present
+        wait: true
+        wait_timeout: 90
+      environment:
+        APP_IMAGE: "{{ lab6_service_image }}"
+
+    - name: Check HTTP readiness
+      ansible.builtin.uri:
+        url: http://127.0.0.1:5000/health
+        status_code: 200
+        return_content: true
+      register: lab6_health
+      until: lab6_health.status == 200 and lab6_health.json.status | default('') == 'ok'
+      retries: 5
+      delay: 2

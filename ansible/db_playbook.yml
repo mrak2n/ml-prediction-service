@@ -1,0 +1,200 @@
+---
+- name: Configure PostgreSQL on VM1
+  hosts: db
+  become: true
+  tasks:
+    - name: Install PostgreSQL and modules for Ansible
+      ansible.builtin.apt:
+        name:
+          - acl
+          - postgresql
+          - postgresql-contrib
+          - python3-psycopg2
+        state: present
+        cache_valid_time: 3600
+
+    - name: Enable PostgreSQL service
+      ansible.builtin.systemd_service:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Check whether the application role already exists
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        login_db: postgres
+        query: "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %(role)s) AS present"
+        named_args:
+          role: "{{ lab6_db_user }}"
+      register: lab6_existing_role
+      changed_when: false
+
+    - name: Require a password when creating the application role
+      ansible.builtin.assert:
+        that:
+          - lab6_existing_role.query_result[0].present or lab6_db_password | length > 0
+        fail_msg: Set LAB6_DB_PASSWORD in the Ansible control environment before creating the role.
+
+    - name: Ensure the application role can log in
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: "{{ lab6_db_user }}"
+        role_attr_flags: LOGIN
+        password: "{{ lab6_db_password | default(omit, true) }}"
+        no_password_changes: true
+        state: present
+      no_log: true
+
+    - name: Ensure the prediction database exists
+      become_user: postgres
+      community.postgresql.postgresql_db:
+        name: "{{ lab6_db_name }}"
+        owner: postgres
+        state: present
+
+    - name: Check whether the predictions table exists
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        login_db: "{{ lab6_db_name }}"
+        query: "SELECT to_regclass('public.predictions') IS NOT NULL AS present"
+      register: lab6_prediction_table
+      changed_when: false
+
+    - name: Initialize the predictions table when needed
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        login_db: "{{ lab6_db_name }}"
+        query: |
+          CREATE TABLE IF NOT EXISTS public.predictions (
+            id SERIAL PRIMARY KEY,
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            input_data JSONB NOT NULL,
+            prediction JSONB NOT NULL,
+            model_version VARCHAR(50) NOT NULL
+          )
+      when: not lab6_prediction_table.query_result[0].present
+
+    - name: Revoke default public database privileges
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        login_db: "{{ lab6_db_name }}"
+        type: database
+        roles: PUBLIC
+        privs: ALL
+        state: absent
+
+    - name: Grant application access to the database
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        login_db: "{{ lab6_db_name }}"
+        type: database
+        roles: "{{ lab6_db_user }}"
+        privs: CONNECT
+
+    - name: Revoke public schema creation
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        login_db: "{{ lab6_db_name }}"
+        type: schema
+        objs: public
+        roles: PUBLIC
+        privs: CREATE
+        state: absent
+
+    - name: Grant application access to the public schema
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        login_db: "{{ lab6_db_name }}"
+        type: schema
+        objs: public
+        roles: "{{ lab6_db_user }}"
+        privs: USAGE
+
+    - name: Grant reads and inserts on predictions
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        login_db: "{{ lab6_db_name }}"
+        type: table
+        objs: predictions
+        schema: public
+        roles: "{{ lab6_db_user }}"
+        privs: SELECT,INSERT
+
+    - name: Grant access to the prediction sequence
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        login_db: "{{ lab6_db_name }}"
+        type: sequence
+        objs: predictions_id_seq
+        schema: public
+        roles: "{{ lab6_db_user }}"
+        privs: USAGE,SELECT
+
+    - name: Read PostgreSQL runtime settings
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        login_db: postgres
+        query: >
+          SELECT current_setting('hba_file') AS hba,
+                 current_setting('listen_addresses') AS listen,
+                 current_setting('ssl') AS ssl
+      register: lab6_pg_settings
+      changed_when: false
+
+    - name: Bind PostgreSQL to the internal network
+      become_user: postgres
+      community.postgresql.postgresql_set:
+        name: listen_addresses
+        value: "localhost,{{ lab6_db_address }}"
+      when: lab6_db_address not in lab6_pg_settings.query_result[0].listen.split(',')
+      notify: Restart PostgreSQL
+
+    - name: Enable PostgreSQL TLS if needed
+      become_user: postgres
+      community.postgresql.postgresql_set:
+        name: ssl
+        value: "on"
+      when: lab6_pg_settings.query_result[0].ssl != 'on'
+      notify: Restart PostgreSQL
+
+    - name: Read the application authentication rule
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        login_db: postgres
+        query: |
+          SELECT EXISTS (
+            SELECT 1 FROM pg_hba_file_rules
+            WHERE type = 'hostssl' AND %(database)s = ANY(database)
+              AND %(app_role)s = ANY(user_name)
+              AND address = %(app_ip)s AND netmask = '255.255.255.255'
+              AND auth_method = 'scram-sha-256' AND error IS NULL
+          ) AS present
+        named_args:
+          database: "{{ lab6_db_name }}"
+          app_role: "{{ lab6_db_user }}"
+          app_ip: "{{ lab6_app_address }}"
+      register: lab6_hba_rule
+      changed_when: false
+
+    - name: Permit the application to connect to its database over TLS
+      community.postgresql.postgresql_pg_hba:
+        dest: "{{ lab6_pg_settings.query_result[0].hba }}"
+        contype: hostssl
+        databases: "{{ lab6_db_name }}"
+        users: "{{ lab6_db_user }}"
+        source: "{{ lab6_app_address }}/32"
+        method: scram-sha-256
+        sort_rules: false
+      when: not lab6_hba_rule.query_result[0].present
+      notify: Reload PostgreSQL
+
+  handlers:
+    - name: Restart PostgreSQL
+      ansible.builtin.systemd_service:
+        name: postgresql
+        state: restarted
+
+    - name: Reload PostgreSQL
+      ansible.builtin.systemd_service:
+        name: postgresql
+        state: reloaded
