@@ -83,3 +83,6 @@ def create_app(model=None):
 
 if __name__ == "__main__":
     create_app().run(host="0.0.0.0", port=5000)
+
+
+LAB5_NEGATIVE_CONTROL=1
