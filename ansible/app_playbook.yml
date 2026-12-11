@@ -3,8 +3,8 @@
   hosts: app
   vars:
     lab6_project_path: /home/student/ml-prediction-service
-    lab6_requested_image: "{{ lookup('ansible.builtin.env', 'LAB6_APP_IMAGE') }}"
-    lab6_service_image: "{{ lab6_requested_image | default(lab6_running_image.stdout, true) }}"
+    prediction_image: "{{ lookup('ansible.builtin.env', 'LAB8_APP_IMAGE') | default(running_images.results[0].stdout, true) }}"
+    logger_image: "{{ lookup('ansible.builtin.env', 'LAB8_LOGGER_IMAGE') | default(running_images.results[1].stdout, true) }}"
   tasks:
     - name: Ensure Docker and Compose v2 are installed
       become: true
@@ -66,21 +66,23 @@
       when: not lab6_dotenv.stat.exists
       no_log: true
 
-    - name: Identify the image used by the current CI/CD deployment
+    - name: Identify the running image pair
       become: true
       ansible.builtin.command:
-        argv: [docker, inspect, ml-app, --format, "{{ '{{.Config.Image}}' }}"]
-      register: lab6_running_image
+        argv: [docker, inspect, "{{ item }}", --format, "{{ '{{.Config.Image}}' }}"]
+      loop: [prediction-service, logger-service]
+      register: running_images
       changed_when: false
-      failed_when: lab6_running_image.rc not in [0, 1]
+      failed_when: running_images.rc not in [0, 1]
 
-    - name: Require a published image pinned by digest
+    - name: Verify the image pair for deployment
       ansible.builtin.assert:
         that:
-          - lab6_service_image is match('^ghcr[.]io/mrak2n/ml-prediction-service/ml-app@sha256:[0-9a-f]{64}$')
-        fail_msg: Set LAB6_APP_IMAGE to a published digest and authenticate to GHCR before a fresh deployment.
+          - prediction_image == 'ml-app:lab8' or prediction_image is match('^ghcr[.]io/mrak2n/ml-prediction-service/ml-app@sha256:[0-9a-f]{64}$')
+          - logger_image == 'ml-logger:lab8' or logger_image is match('^ghcr[.]io/mrak2n/ml-prediction-service/logger-service@sha256:[0-9a-f]{64}$')
+        fail_msg: Set LAB8_APP_IMAGE and LAB8_LOGGER_IMAGE to published digests before a fresh deployment.
 
-    - name: Converge the ML service with Docker Compose
+    - name: Converge both services and monitoring with Docker Compose
       become: true
       community.docker.docker_compose_v2:
         project_src: "{{ lab6_project_path }}/docker"
@@ -93,9 +95,10 @@
         wait: true
         wait_timeout: 90
       environment:
-        APP_IMAGE: "{{ lab6_service_image }}"
+        APP_IMAGE: "{{ prediction_image }}"
+        LOGGER_IMAGE: "{{ logger_image }}"
 
-    - name: Check HTTP readiness
+    - name: Check the prediction HTTP endpoint
       ansible.builtin.uri:
         url: http://127.0.0.1:5000/health
         status_code: 200
@@ -104,3 +107,33 @@
       until: lab6_health.status == 200 and lab6_health.json.status | default('') == 'ok'
       retries: 5
       delay: 2
+
+    - name: Check the private logger HTTP endpoint
+      become: true
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - logger-service
+          - python
+          - -c
+          - import urllib.request; urllib.request.urlopen("http://127.0.0.1:5001/health", timeout=3).close()
+      changed_when: false
+
+    - name: Validate the monitoring configuration
+      become: true
+      ansible.builtin.command:
+        argv: [docker, exec, docker-prometheus-1, promtool, check, config, /etc/prometheus/lab/prometheus.yml]
+      changed_when: false
+
+    - name: Read the active Prometheus configuration
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/api/v1/status/config
+        return_content: true
+      register: prometheus_config
+
+    - name: Load the logger scrape job into Prometheus
+      become: true
+      ansible.builtin.command:
+        argv: [docker, kill, --signal=HUP, docker-prometheus-1]
+      when: "'job_name: logger-service' not in prometheus_config.json.data.yaml"

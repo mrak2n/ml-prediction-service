@@ -3,12 +3,12 @@ set -euo pipefail
 umask 077
 
 repository="$HOME/ml-prediction-service"
-image_repository="ghcr.io/mrak2n/ml-prediction-service/ml-app"
-read -r action commit digest registry_user extra <<< "${SSH_ORIGINAL_COMMAND:-}"
+image_namespace="ghcr.io/mrak2n/ml-prediction-service"
+read -r action commit digest logger_digest registry_user extra <<< "${SSH_ORIGINAL_COMMAND:-}"
 if [[ "$action" != deploy || ! "$commit" =~ ^[0-9a-f]{40}$ ||
-    ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ||
+    ! "$digest" =~ ^sha256:[0-9a-f]{64}$ || ! "$logger_digest" =~ ^sha256:[0-9a-f]{64}$ ||
     ! "$registry_user" =~ ^[A-Za-z0-9_-]+$ || -n "$extra" ]]; then
-    echo "Expected: deploy <commit SHA> <SHA256 digest> <registry user>" >&2
+    echo "Expected: deploy <commit SHA> <prediction digest> <logger digest> <registry user>" >&2
     exit 2
 fi
 read -r registry_token
@@ -45,25 +45,35 @@ printf '%s\n' "$registry_token" |
 unset registry_token
 
 compose=(docker compose --project-name docker -f docker/docker-compose.deploy.yml)
-previous_image=$(docker inspect ml-app --format '{{.Config.Image}}' 2>/dev/null || true)
-export APP_IMAGE="$image_repository@$digest"
+previous_image=$(docker inspect prediction-service --format '{{.Config.Image}}' 2>/dev/null || true)
+previous_logger=$(docker inspect logger-service --format '{{.Config.Image}}' 2>/dev/null || true)
+export APP_IMAGE="$image_namespace/ml-app@$digest"
+export LOGGER_IMAGE="$image_namespace/logger-service@$logger_digest"
 "${compose[@]}" pull
 
-image_revision=$(docker image inspect "$APP_IMAGE" \
-    --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
-if [[ "$image_revision" != "$commit" ]]; then
-    echo "Image revision $image_revision does not match $commit" >&2
-    exit 1
-fi
+for image in "$APP_IMAGE" "$LOGGER_IMAGE"; do
+    image_revision=$(docker image inspect "$image" \
+        --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+    if [[ "$image_revision" != "$commit" ]]; then
+        echo "Image revision $image_revision does not match $commit for $image" >&2
+        exit 1
+    fi
+done
 
-if ! "${compose[@]}" up -d --no-build --wait --wait-timeout 75; then
-    if [[ -n "$previous_image" && "$previous_image" != "$APP_IMAGE" ]]; then
-        echo "Deployment failed. Restoring $previous_image." >&2
-        APP_IMAGE="$previous_image" "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 75
+if ! "${compose[@]}" up -d --no-build --wait --wait-timeout 90; then
+    if [[ -n "$previous_image" && -n "$previous_logger" ]]; then
+        echo "Deployment failed. Restoring the previous image pair." >&2
+        APP_IMAGE="$previous_image" LOGGER_IMAGE="$previous_logger" \
+            "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 90
     fi
     exit 1
 fi
 
-docker inspect ml-app --format 'Running {{.Config.Image}} ({{.State.Health.Status}})'
+"${compose[@]}" exec -T prometheus promtool check config /etc/prometheus/lab/prometheus.yml
+"${compose[@]}" kill -s HUP prometheus
+docker inspect prediction-service logger-service \
+    --format 'Running {{.Name}} {{.Config.Image}} ({{.State.Health.Status}})'
 curl --fail --silent --show-error --max-time 5 http://127.0.0.1:5000/health
+"${compose[@]}" exec -T logger-service python -c \
+    'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:5001/health",timeout=3).read().decode())'
 echo "Deployed commit $commit"

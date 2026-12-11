@@ -3,9 +3,9 @@ include: [compose.monitoring.yml]
 services:
   app:
     image: ${APP_IMAGE:?Set APP_IMAGE to the image published by CI}
-    container_name: ml-app
-    env_file:
-      - .env
+    container_name: prediction-service
+    environment:
+      LOGGER_URL: http://logger-service:5001/log
     ports:
       - "5000:5000"
     restart: unless-stopped
@@ -15,6 +15,23 @@ services:
         - python
         - -c
         - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=2).close()"
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+
+  logger-service:
+    image: ${LOGGER_IMAGE:?Set LOGGER_IMAGE to the image published by CI}
+    container_name: logger-service
+    env_file:
+      - .env
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health', timeout=2).close()"
       interval: 3s
       timeout: 3s
       retries: 20

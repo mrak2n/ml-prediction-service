@@ -2,13 +2,11 @@ import json
 import math
 import os
 from time import perf_counter
-from contextlib import closing
 from pathlib import Path
+from urllib.request import Request, urlopen
 
-import psycopg2
 from flask import Flask, Response, g, jsonify, request
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
-from psycopg2.extras import Json
 
 from model.load_model import load_model
 
@@ -17,29 +15,20 @@ DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[1] / "model" / "model.pkl"
 MODEL_VERSION = "digits-rf-v1"
 
 
-def save_prediction(features, result):
-    with closing(
-        psycopg2.connect(
-            host=os.environ["DB_HOST"],
-            port=os.getenv("DB_PORT", "5432"),
-            dbname=os.environ["DB_NAME"],
-            user=os.environ["DB_USER"],
-            password=os.environ["DB_PASSWORD"],
-            sslmode=os.getenv("DB_SSLMODE", "require"),
-            connect_timeout=5,
-            application_name="ml-app",
-        )
-    ) as connection:
-        with connection, connection.cursor() as cursor:
-            cursor.execute(
-                """
-                INSERT INTO predictions (input_data, prediction, model_version)
-                VALUES (%s, %s, %s)
-                RETURNING id
-                """,
-                (Json({"features": features}), Json(result), MODEL_VERSION),
-            )
-            return cursor.fetchone()[0]
+def log_prediction(features, result):
+    event = {"input_data": {"features": features}, "prediction": result, "model_version": MODEL_VERSION}
+    outbound = Request(
+        os.getenv("LOGGER_URL", "http://logger-service:5001/log"),
+        data=json.dumps(event).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(outbound, timeout=5) as response:
+        payload = json.load(response)
+        prediction_id = payload.get("id") if isinstance(payload, dict) else None
+        if response.status != 201 or type(prediction_id) is not int or prediction_id <= 0:
+            raise ValueError("Invalid response from logger-service")
+        return prediction_id
 
 
 def create_app(model=None):
@@ -54,7 +43,7 @@ def create_app(model=None):
         "ml_predictions_total", "Computed predictions", ["model_version", "predicted_class"], registry=registry
     )
     latency = Histogram("ml_prediction_latency_seconds", "Prediction request latency", registry=registry)
-    storage_errors = Counter("ml_db_errors_total", "Prediction storage errors", registry=registry)
+    storage_errors = Counter("ml_logger_errors_total", "Logger delivery errors", registry=registry)
     accuracy = Gauge(
         "ml_model_validation_accuracy", "Accuracy on the labelled holdout set", ["model_version"], registry=registry
     )
@@ -83,7 +72,7 @@ def create_app(model=None):
 
     @app.get("/health")
     def health():
-        return jsonify(status="ok")
+        return jsonify(status="ok", service="prediction")
 
     @app.post("/predict")
     def predict():
@@ -110,11 +99,11 @@ def create_app(model=None):
         predictions.labels(model_version=MODEL_VERSION, predicted_class=str(result["class"])).inc()
 
         try:
-            prediction_id = save_prediction(features, result)
-        except (KeyError, psycopg2.Error):
+            prediction_id = log_prediction(features, result)
+        except (OSError, ValueError):
             storage_errors.inc()
-            app.logger.exception("Could not save prediction")
-            return jsonify(error="Prediction storage unavailable"), 503
+            app.logger.warning("Prediction delivery to logger-service was unconfirmed", exc_info=True)
+            return jsonify(**result, id=None, model_version=MODEL_VERSION, storage_status="unconfirmed")
 
         return jsonify(**result, id=prediction_id, model_version=MODEL_VERSION)
 
