@@ -2,13 +2,13 @@ import json
 import pickle
 from pathlib import Path
 
-from sklearn.datasets import load_wine
+from sklearn.datasets import load_digits
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
 
 
 def main():
-    features, classes = load_wine(return_X_y=True)
+    features, classes = load_digits(return_X_y=True)
     x_train, x_holdout, y_train, y_holdout = train_test_split(
         features, classes, test_size=0.25, stratify=classes, random_state=42
     )

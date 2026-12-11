@@ -14,7 +14,7 @@ from model.load_model import load_model
 
 
 DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[1] / "model" / "model.pkl"
-MODEL_VERSION = "wine-rf-v2"
+MODEL_VERSION = "digits-rf-v1"
 
 
 def save_prediction(features, result):
