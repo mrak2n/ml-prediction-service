@@ -1,0 +1,24 @@
+groups:
+  - name: ml-service
+    rules:
+      - alert: MLServiceDown
+        expr: up{job="ml-app"} == 0
+        for: 20s
+        labels:
+          severity: critical
+        annotations:
+          summary: Prediction service scrape failed
+      - alert: MLAccuracyLow
+        expr: ml_model_validation_accuracy < 0.90
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: Holdout accuracy below 90 percent
+      - alert: MLPredictionLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(ml_prediction_latency_seconds_bucket[2m]))) > 1
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: Prediction p95 latency above one second

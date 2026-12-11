@@ -7,3 +7,6 @@ venv/
 *.log
 model/*.pkl
 !model/.gitkeep
+
+# Evaluation artifact generated with the trained model
+/model/model.json

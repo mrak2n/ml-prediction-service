@@ -1,17 +1,20 @@
+import json
 import math
 import os
+from time import perf_counter
 from contextlib import closing
 from pathlib import Path
 
 import psycopg2
-from flask import Flask, jsonify, request
+from flask import Flask, Response, g, jsonify, request
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 from psycopg2.extras import Json
 
 from model.load_model import load_model
 
 
 DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[1] / "model" / "model.pkl"
-MODEL_VERSION = "wine-rf-v1"
+MODEL_VERSION = "wine-rf-v2"
 
 
 def save_prediction(features, result):
@@ -40,9 +43,43 @@ def save_prediction(features, result):
 
 
 def create_app(model=None):
+    model_path = None
     if model is None:
-        model = load_model(os.getenv("MODEL_PATH", str(DEFAULT_MODEL_PATH)))
+        model_path = Path(os.getenv("MODEL_PATH", str(DEFAULT_MODEL_PATH)))
+        model = load_model(model_path)
     app = Flask(__name__)
+    registry = CollectorRegistry()
+    requests = Counter("ml_prediction_requests_total", "Prediction HTTP requests", ["status"], registry=registry)
+    predictions = Counter(
+        "ml_predictions_total", "Computed predictions", ["model_version", "predicted_class"], registry=registry
+    )
+    latency = Histogram("ml_prediction_latency_seconds", "Prediction request latency", registry=registry)
+    storage_errors = Counter("ml_db_errors_total", "Prediction storage errors", registry=registry)
+    accuracy = Gauge(
+        "ml_model_validation_accuracy", "Accuracy on the labelled holdout set", ["model_version"], registry=registry
+    )
+    model_info = Gauge("ml_model_info", "Loaded model version", ["version"], registry=registry)
+    model_info.labels(version=MODEL_VERSION).set(1)
+    if model_path is not None:
+        evaluation = model_path.with_suffix(".json")
+        if evaluation.is_file():
+            accuracy.labels(model_version=MODEL_VERSION).set(json.loads(evaluation.read_text())["accuracy"])
+
+    @app.before_request
+    def begin_prediction():
+        if request.endpoint == "predict":
+            g.prediction_started = perf_counter()
+
+    @app.after_request
+    def observe_prediction(response):
+        if "prediction_started" in g:
+            requests.labels(status=str(response.status_code)).inc()
+            latency.observe(perf_counter() - g.prediction_started)
+        return response
+
+    @app.get("/metrics")
+    def metrics():
+        return Response(generate_latest(registry), content_type=CONTENT_TYPE_LATEST)
 
     @app.get("/health")
     def health():
@@ -70,9 +107,12 @@ def create_app(model=None):
         except (OverflowError, ValueError):
             return jsonify(bad_features), 400
 
+        predictions.labels(model_version=MODEL_VERSION, predicted_class=str(result["class"])).inc()
+
         try:
             prediction_id = save_prediction(features, result)
         except (KeyError, psycopg2.Error):
+            storage_errors.inc()
             app.logger.exception("Could not save prediction")
             return jsonify(error="Prediction storage unavailable"), 503
 

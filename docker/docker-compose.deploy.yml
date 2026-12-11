@@ -1,3 +1,5 @@
+include: [compose.monitoring.yml]
+
 services:
   app:
     image: ${APP_IMAGE:?Set APP_IMAGE to the image published by CI}

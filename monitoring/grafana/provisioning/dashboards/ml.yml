@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: ml-service
+    type: file
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/lab-dashboards
